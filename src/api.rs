@@ -7,6 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
+pub struct TabStreamEvent {
+    pub tab_id: u64,
+    pub event: StreamEvent,
+}
+
+#[derive(Debug, Clone)]
 pub enum StreamEvent {
     Delta(String),
     Tokens(u64),
@@ -73,16 +79,21 @@ struct ApiError {
     message: Option<String>,
 }
 
-/// Spawn a non-blocking Gemini SSE stream via system `curl`.
+/// Spawn a non-blocking Gemini SSE stream tied to a specific tab.
 /// The API key is passed through stdin `--config -` so it never shows in `ps`.
 pub fn spawn_gemini_stream(
+    tab_id: u64,
     api_key: String,
     model: String,
     system_prompt: Option<String>,
     history: Vec<ApiMessage>,
-    tx: Sender<StreamEvent>,
+    tx: Sender<TabStreamEvent>,
     cancel: Arc<AtomicBool>,
 ) {
+    let send = move |event: StreamEvent| {
+        let _ = tx.send(TabStreamEvent { tab_id, event });
+    };
+
     std::thread::spawn(move || {
         let contents = history
             .into_iter()
@@ -106,7 +117,7 @@ pub fn spawn_gemini_stream(
         }) {
             Ok(p) => p,
             Err(e) => {
-                let _ = tx.send(StreamEvent::Error(format!("Failed to serialize request: {e}")));
+                send(StreamEvent::Error(format!("Failed to serialize request: {e}")));
                 return;
             }
         };
@@ -139,7 +150,7 @@ pub fn spawn_gemini_stream(
         {
             Ok(c) => c,
             Err(e) => {
-                let _ = tx.send(StreamEvent::Error(format!("Could not run curl: {e}")));
+                send(StreamEvent::Error(format!("Could not run curl: {e}")));
                 return;
             }
         };
@@ -148,14 +159,14 @@ pub fn spawn_gemini_stream(
             let escaped_key = api_key.replace('\\', "\\\\").replace('"', "\\\"");
             let cfg_line = format!("header = \"x-goog-api-key: {}\"\n", escaped_key);
             if let Err(e) = stdin.write_all(cfg_line.as_bytes()) {
-                let _ = tx.send(StreamEvent::Error(format!("Failed to pass auth header: {e}")));
+                send(StreamEvent::Error(format!("Failed to pass auth header: {e}")));
                 let _ = child.kill();
                 return;
             }
         }
 
         let Some(stdout) = child.stdout.take() else {
-            let _ = tx.send(StreamEvent::Error("No response stream from curl".to_string()));
+            send(StreamEvent::Error("No response stream from curl".to_string()));
             let _ = child.kill();
             return;
         };
@@ -168,13 +179,13 @@ pub fn spawn_gemini_stream(
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = tx.send(StreamEvent::Done);
+                send(StreamEvent::Done);
                 return;
             }
             let line = match line_res {
                 Ok(l) => l,
                 Err(e) => {
-                    let _ = tx.send(StreamEvent::Error(format!("Stream read error: {e}")));
+                    send(StreamEvent::Error(format!("Stream read error: {e}")));
                     break;
                 }
             };
@@ -187,7 +198,7 @@ pub fn spawn_gemini_stream(
                 if let Ok(chunk) = serde_json::from_str::<StreamChunk>(json_str) {
                     if let Some(err) = chunk.error {
                         let msg = err.message.unwrap_or_else(|| "Gemini API error".to_string());
-                        let _ = tx.send(StreamEvent::Error(msg));
+                        send(StreamEvent::Error(msg));
                         let _ = child.wait();
                         return;
                     }
@@ -197,7 +208,7 @@ pub fn spawn_gemini_stream(
                                 for p in parts {
                                     if let Some(t) = p.text {
                                         if !t.is_empty() {
-                                            let _ = tx.send(StreamEvent::Delta(t));
+                                            send(StreamEvent::Delta(t));
                                         }
                                     }
                                 }
@@ -205,14 +216,12 @@ pub fn spawn_gemini_stream(
                         }
                     }
                     if let Some(tok) = chunk.usage_metadata.and_then(|u| u.total_token_count) {
-                        let _ = tx.send(StreamEvent::Tokens(tok));
+                        send(StreamEvent::Tokens(tok));
                     }
                 }
-            } else if !saw_sse_data && !line.trim().is_empty() {
-                if raw_error_buf.len() < 4096 {
-                    raw_error_buf.push_str(&line);
-                    raw_error_buf.push('\n');
-                }
+            } else if !saw_sse_data && !line.trim().is_empty() && raw_error_buf.len() < 4096 {
+                raw_error_buf.push_str(&line);
+                raw_error_buf.push('\n');
             }
         }
 
@@ -220,17 +229,17 @@ pub fn spawn_gemini_stream(
         if !saw_sse_data {
             if let Ok(chunk) = serde_json::from_str::<StreamChunk>(&raw_error_buf) {
                 if let Some(msg) = chunk.error.and_then(|e| e.message) {
-                    let _ = tx.send(StreamEvent::Error(msg));
+                    send(StreamEvent::Error(msg));
                     return;
                 }
             }
             if !raw_error_buf.trim().is_empty() {
-                let _ = tx.send(StreamEvent::Error(raw_error_buf.trim().to_string()));
+                send(StreamEvent::Error(raw_error_buf.trim().to_string()));
                 return;
             }
             if let Ok(s) = status {
                 if !s.success() {
-                    let _ = tx.send(StreamEvent::Error(format!(
+                    send(StreamEvent::Error(format!(
                         "Request failed (exit code {:?}). Check your network or API key.",
                         s.code()
                     )));
@@ -239,26 +248,32 @@ pub fn spawn_gemini_stream(
             }
         }
 
-        let _ = tx.send(StreamEvent::Done);
+        send(StreamEvent::Done);
     });
 }
 
 /// Instant preview responder when no API key is configured yet.
-pub fn spawn_demo_stream(prompt: String, model: String, tx: Sender<StreamEvent>, cancel: Arc<AtomicBool>) {
+pub fn spawn_demo_stream(
+    tab_id: u64,
+    prompt: String,
+    model: String,
+    tx: Sender<TabStreamEvent>,
+    cancel: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         let reply = format!(
             "## Gemini × opencode Preview\n\n\
 You asked: *\"{prompt}\"*\n\n\
-You're running in **demo mode** (no API key configured yet). To connect live to `{model}`:\n\n\
-- Run `/key YOUR_GEMINI_API_KEY` right here (stored with `0600` perms)\n\
+Running in **demo mode** (no API key configured). To switch `{model}` to live streaming:\n\n\
+- Run `/key YOUR_GEMINI_API_KEY` right here (masked input, saved with `0600` perms)\n\
 - Or export `GEMINI_API_KEY` in your shell before launching\n\n\
 ```rust\n\
-// Fast native startup — zero async runtime bloat\n\
-fn greet(name: &str) -> String {{\n\
-    format!(\"Hello from {{name}} ✦\")\n\
+// Fast native startup — independent streaming per tab\n\
+fn greet(tab: &str) -> String {{\n\
+    format!(\"Ready in {{tab}} ✦\")\n\
 }}\n\
 ```\n\n\
-> Tip: try `/theme` to cycle **Gemini Dark**, **Aurora**, **Midnight OLED**, and **Gemini Light**, or `/model` to switch Gemini models."
+> Try `Ctrl+T` to open another tab, `Ctrl+X` to close (`Ctrl+Z` restores it), or `/theme` to cycle themes."
         );
 
         let chars: Vec<char> = reply.chars().collect();
@@ -270,14 +285,23 @@ fn greet(name: &str) -> String {{\n\
             }
             let end = (idx + 6).min(chars.len());
             let chunk: String = chars[idx..end].iter().collect();
-            let _ = tx.send(StreamEvent::Delta(chunk));
+            let _ = tx.send(TabStreamEvent {
+                tab_id,
+                event: StreamEvent::Delta(chunk),
+            });
             count += 1;
             if count % 6 == 0 {
-                let _ = tx.send(StreamEvent::Tokens((end / 4) as u64 + 18));
+                let _ = tx.send(TabStreamEvent {
+                    tab_id,
+                    event: StreamEvent::Tokens((end / 4) as u64 + 18),
+                });
             }
             idx = end;
             std::thread::sleep(Duration::from_millis(14));
         }
-        let _ = tx.send(StreamEvent::Done);
+        let _ = tx.send(TabStreamEvent {
+            tab_id,
+            event: StreamEvent::Done,
+        });
     });
 }

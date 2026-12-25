@@ -21,6 +21,8 @@ pub struct Config {
     pub theme: String,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub reduced_motion: bool,
 }
 
 fn default_model() -> String {
@@ -38,6 +40,7 @@ impl Default for Config {
             model: default_model(),
             theme: default_theme(),
             system_prompt: None,
+            reduced_motion: false,
         }
     }
 }
@@ -61,7 +64,6 @@ impl Config {
             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
             .unwrap_or_default();
 
-        // Environment variable takes precedence over stored file key when present.
         if let Ok(env_key) = std::env::var("GEMINI_API_KEY") {
             let trimmed = env_key.trim();
             if !trimmed.is_empty() {
@@ -74,11 +76,19 @@ impl Config {
             }
         }
 
+        if std::env::var("REDUCED_MOTION")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+        {
+            cfg.reduced_motion = true;
+        }
+
         cfg
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
-        let path = Self::config_path().ok_or_else(|| "Could not determine config directory".to_string())?;
+        let path = Self::config_path()
+            .ok_or_else(|| "Could not determine config directory".to_string())?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
